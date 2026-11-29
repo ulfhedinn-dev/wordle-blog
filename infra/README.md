@@ -15,6 +15,15 @@ Cost: $0 (SNS email is free for the first 1,000 a month; IAM is free).
 
 This creates production AWS resources outside any app's deploy pipeline. Apply it only after the owner signs off on the change.
 
+Before the first deploy, run two checks:
+
+```sh
+aws cloudformation validate-template --region us-east-1 --template-body file://infra/owner-alerts.yml
+# The existing GitHub OIDC provider must list sts.amazonaws.com, or the role's aud condition never matches:
+aws iam get-open-id-connect-provider --query ClientIDList \
+  --open-id-connect-provider-arn "arn:aws:iam::$(aws sts get-caller-identity --query Account --output text):oidc-provider/token.actions.githubusercontent.com"
+```
+
 ```sh
 aws cloudformation deploy \
   --region us-east-1 \
@@ -26,11 +35,15 @@ aws cloudformation deploy \
       GitHubOidcProviderArn="arn:aws:iam::$(aws sts get-caller-identity --query Account --output text):oidc-provider/token.actions.githubusercontent.com"
 ```
 
-On later updates, pass the same address again. Changing it replaces the subscription, and the owner has to confirm the new one.
+On later updates, **leave `OwnerEmail` out** of `--parameter-overrides`: `deploy` reuses the previous value. Only pass it to change the address. A new or mistyped address replaces the subscription, and alerts stop until someone confirms the new one.
 
 After the first deploy:
 
-1. The owner clicks **Confirm subscription** in the email from AWS Notifications. Check that it worked: `aws sns list-subscriptions-by-topic --topic-arn <TopicArn>` should show a real subscription ARN, not `PendingConfirmation`.
+1. Confirm the subscription **without clicking the link**. Every SNS email has an unsubscribe link that anyone can use, including a mail scanner or someone the alert was forwarded to. Confirming from the CLI means only an authenticated AWS principal can unsubscribe:
+   - In the AWS Notifications email, copy the **Confirm subscription** link but don't open it. Take its `Token=` value.
+   - Run `aws sns confirm-subscription --region us-east-1 --topic-arn <TopicArn> --token <Token> --authenticate-on-unsubscribe true`.
+   - Check it worked: `aws sns list-subscriptions-by-topic --topic-arn <TopicArn>` should show a real subscription ARN, not `PendingConfirmation`.
+   - If the link was already clicked, alerts still work, but anyone with an alert email can unsubscribe. That's acceptable. If it does get unsubscribed, re-running the deploy won't bring it back, because CloudFormation doesn't notice the deletion. Instead, run `aws sns subscribe --region us-east-1 --topic-arn <TopicArn> --protocol email --notification-endpoint <address>` and confirm it as above.
 2. Set the repository **variables** (not secrets) on each site that uses it, taking the values from the stack outputs:
    - `OWNER_ALERTS_ROLE_ARN` = `RoleArn`
    - `OWNER_ALERTS_TOPIC_ARN` = `TopicArn`

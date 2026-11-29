@@ -33,13 +33,6 @@ defaults:
     values:
       layout: post
 
-# Not site content. Listing anything here replaces Jekyll's default excludes, so they're repeated.
+# Not site content (Jekyll keeps its default excludes alongside these).
 exclude:
   - infra/
-  - .sass-cache/
-  - .jekyll-cache/
-  - gemfiles/
-  - Gemfile
-  - Gemfile.lock
-  - node_modules/
-  - vendor/
