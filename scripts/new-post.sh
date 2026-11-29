@@ -22,7 +22,9 @@ SOLVED="${4:?solved (true/false) required}"
 EMOJI_GRID="${5:?emoji_grid required}"
 BODY="${6:-}"
 
-TODAY=$(date +%Y-%m-%d)
+# Posts are dated in Pacific time; derive the offset so it is right in both PST and PDT.
+TODAY=$(TZ=America/Los_Angeles date +%Y-%m-%d)
+UTC_OFFSET=$(TZ=America/Los_Angeles date +%z)
 ANSWER_LOWER=$(echo "$ANSWER" | tr '[:upper:]' '[:lower:]')
 
 if [ "$SOLVED" = "true" ]; then
@@ -46,7 +48,7 @@ cat > "$FILEPATH" <<EOF
 ---
 layout: post
 title: "Wordle #${PUZZLE_NUM}: ${ANSWER} (${SCORE})"
-date: ${TODAY} 07:00:00 -0700
+date: ${TODAY} 07:00:00 ${UTC_OFFSET}
 wordle_number: ${PUZZLE_NUM}
 answer: ${ANSWER}
 solved: ${SOLVED}
