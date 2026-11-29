@@ -1,0 +1,102 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Shared owner alert path for ulfhedinn-dev sites that have no AWS app of their own
+  (GitHub Pages and other Tier 1s sites). One SNS topic with the owner's email
+  subscription, and one GitHub OIDC role whose only permission is sns:Publish on it.
+  See infra/README.md. Stack name: ulfhedinn-owner-alerts (us-east-1).
+
+Parameters:
+  OwnerEmail:
+    Type: String
+    Description: >-
+      Owner's alert address. Supplied at deploy time and never committed (this repo is public).
+      The owner must click the SNS confirmation email before alerts are delivered.
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    NoEcho: true
+  GitHubOidcProviderArn:
+    Type: String
+    Description: >-
+      Existing IAM OIDC provider for token.actions.githubusercontent.com in this account
+      (already used by the app deploy roles; there can only be one per account).
+    AllowedPattern: "^arn:aws:iam::[0-9]{12}:oidc-provider/token\\.actions\\.githubusercontent\\.com$"
+
+Resources:
+  OwnerAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: ulfhedinn-owner-alerts
+      DisplayName: ulfhedinn alerts
+
+  OwnerEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OwnerAlertsTopic
+      Protocol: email
+      Endpoint: !Ref OwnerEmail
+
+  # Only principals in this account may publish, and only over TLS.
+  OwnerAlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref OwnerAlertsTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountPublishOnly
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: sns:Publish
+            Resource: !Ref OwnerAlertsTopic
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref OwnerAlertsTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # Subjects use the ID-qualified format this org's tokens carry (ULF-56):
+  #   repo:<org>@<org-id>/<repo>@<repo-id>:ref:refs/heads/main
+  # Only workflows running on main can assume it: scheduled canaries, pushes to main and
+  # workflow_dispatch from main. Jobs that declare a GitHub environment get an
+  # `environment:<name>` subject instead and will NOT match; alert jobs must not set one.
+  # To add a site, append its subject here and ship it as a reviewed PR.
+  OwnerAlertsPublishRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-owner-alerts-publish
+      Description: GitHub Actions (main only) on ulfhedinn-dev sites; sns:Publish to ulfhedinn-owner-alerts only.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  - repo:ulfhedinn-dev@337987238/wordle-blog@1195436951:ref:refs/heads/main
+                  - repo:ulfhedinn-dev@337987238/random-shopper@1173003108:ref:refs/heads/main
+                  - repo:ulfhedinn-dev@337987238/trmnl-school-menu@1182821808:ref:refs/heads/main
+      Policies:
+        - PolicyName: publish-owner-alerts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref OwnerAlertsTopic
+
+Outputs:
+  TopicArn:
+    Description: Repository variable OWNER_ALERTS_TOPIC_ARN
+    Value: !Ref OwnerAlertsTopic
+  RoleArn:
+    Description: Repository variable OWNER_ALERTS_ROLE_ARN
+    Value: !GetAtt OwnerAlertsPublishRole.Arn
