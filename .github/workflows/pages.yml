@@ -46,3 +46,27 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  # GitHub's failure email goes to whoever pushed (usually the posting bot), so tell the owner.
+  alert-owner:
+    runs-on: ubuntu-latest
+    needs: [ci, build, deploy]
+    if: failure()
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure AWS credentials
+        if: vars.OWNER_ALERTS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.OWNER_ALERTS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Email the owner
+        env:
+          OWNER_ALERTS_TOPIC_ARN: ${{ vars.OWNER_ALERTS_TOPIC_ARN }}
+          SHA: ${{ github.sha }}
+        run: |
+          bash .github/scripts/owner_alert.sh "wordle-blog: GitHub Pages deploy failed" \
+            "The Pages build/deploy for ${SHA} failed, so the live site was not updated. Fix forward, or roll back by reverting the commit (README: 'How it deploys / how to roll back')."
