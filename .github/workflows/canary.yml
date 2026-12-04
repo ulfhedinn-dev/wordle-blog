@@ -1,0 +1,67 @@
+name: Freshness canary
+
+# Independent of the posting job and of pages.yml: checks the live site is up and that
+# today's (Pacific) post is published. The post lands at ~7 AM PT from the OpenClaw cron on
+# the Mac Mini, so this checks three times from late morning to afternoon PT. GitHub sometimes
+# drops or delays scheduled runs, so one lost run doesn't hide a missed day. Every failing run
+# emails the owner through the shared `ulfhedinn-owner-alerts` SNS topic.
+#
+# Repository variables (set once the shared topic and role exist):
+#   OWNER_ALERTS_ROLE_ARN  - IAM role this repo assumes via OIDC (sns:Publish on the topic only)
+#   OWNER_ALERTS_TOPIC_ARN - arn of the ulfhedinn-owner-alerts topic
+on:
+  schedule:
+    # 19:23, 21:23 and 23:23 UTC = 11:23 AM-3:23 PM PST / 12:23-4:23 PM PDT.
+    - cron: "23 19,21,23 * * *"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: freshness-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Site up + today's post published
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check site and today's post
+        id: check
+        run: |
+          set -o pipefail
+          if bash .github/scripts/freshness_check.sh | tee check.log; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$(tail -n 1 check.log)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS credentials
+        if: steps.check.outputs.ok != 'true' && vars.OWNER_ALERTS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.OWNER_ALERTS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Email the owner
+        if: steps.check.outputs.ok != 'true'
+        env:
+          OWNER_ALERTS_TOPIC_ARN: ${{ vars.OWNER_ALERTS_TOPIC_ARN }}
+          REASON: ${{ steps.check.outputs.reason || 'Freshness check failed unexpectedly (see the run log).' }}
+        run: |
+          bash .github/scripts/owner_alert.sh "wordle-blog: ${REASON}" \
+            "${REASON} Check https://wordle.ulfhedinn.net and the OpenClaw Wordle cron on the Mac Mini (README: 'If a day is missing')."
+
+      - name: Fail the run
+        if: steps.check.outputs.ok != 'true'
+        env:
+          REASON: ${{ steps.check.outputs.reason || 'Freshness check failed unexpectedly (see the run log).' }}
+        run: |
+          echo "::error::${REASON}"
+          exit 1
