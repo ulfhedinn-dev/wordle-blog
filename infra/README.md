@@ -9,7 +9,7 @@ It lives here because wordle-blog is the first site to use it. It isn't wordle-b
 | SNS topic | `ulfhedinn-owner-alerts` (us-east-1), with the owner's email subscription |
 | IAM role | `github-owner-alerts-publish`: GitHub OIDC, `main` branch only, `sns:Publish` on that topic and nothing else |
 | IAM user | `k3s-cluster-owner-alerts`: static key for the home k3s cluster (no OIDC there). `sns:Publish` on that topic, plus `cloudwatch:PutMetricData` in namespace `Ulfhedinn/K3s` only. No console login |
-| CloudWatch alarm | `k3s-cluster-heartbeat-missing`: emails the topic after 15 minutes with no `Heartbeat` metric from the cluster, and again when it recovers |
+| CloudWatch alarm | `k3s-cluster-heartbeat-missing`: emails the topic after 15–20 minutes with no `Heartbeat` metric from the cluster, and again when it recovers |
 
 Cost: about $0.40/month: $0.10 for the alarm and $0.30 for the one custom metric. SNS email is free for the first 1,000 a month, and IAM is free.
 
@@ -68,20 +68,28 @@ To get `<repo-id>`, run `gh api repos/ulfhedinn-dev/<repo> --jq .id`. Jobs that 
 The cluster's access key is created by hand, never by CloudFormation, so the secret doesn't show up in stack outputs or events. It is piped straight into a SealedSecret, so the plaintext key is never written to disk or pasted anywhere; only the encrypted file is:
 
 ```sh
+set -o pipefail
 # Stop if the user already has a key: rotate instead (below).
 aws iam list-access-keys --user-name k3s-cluster-owner-alerts
-# Use the read-only kubeconfig; this only reads the controller's public cert.
+# Fetch the controller's public cert first, so a cluster problem stops you before a key exists.
+# The read-only kubeconfig is enough.
+kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --fetch-cert > sealing-cert.pem
+openssl x509 -in sealing-cert.pem -noout -enddate   # must print a date; stop here if it errors
 aws iam create-access-key --user-name k3s-cluster-owner-alerts --output json \
   | jq '{apiVersion: "v1", kind: "Secret", type: "Opaque",
          metadata: {name: "owner-alerts-aws", namespace: "monitoring"},
          stringData: {AWS_ACCESS_KEY_ID: .AccessKey.AccessKeyId, AWS_SECRET_ACCESS_KEY: .AccessKey.SecretAccessKey}}' \
-  | kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --scope strict -o yaml \
+  | kubeseal --cert sealing-cert.pem --scope strict -o yaml \
   > sealed-secret-owner-alerts-aws.yaml
-kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --validate < sealed-secret-owner-alerts-aws.yaml
+# --validate passes an empty file, so check the content too.
+grep -q 'AWS_SECRET_ACCESS_KEY:' sealed-secret-owner-alerts-aws.yaml \
+  && kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --validate < sealed-secret-owner-alerts-aws.yaml
 ```
+
+If any step after `create-access-key` fails, nobody holds the new key: delete it (`aws iam list-access-keys`, then `aws iam delete-access-key --access-key-id <id>`) and start again. Keep `cli_history` off in the AWS CLI config, or the secret is saved under `~/.aws/cli/history`.
 
 Then commit the file to k3s-cluster as `infrastructure/monitoring/sealed-secret-owner-alerts-aws.yaml`. To rotate: create a second key the same way, land the new SealedSecret, wait for the cluster to pick it up, then `aws iam delete-access-key` the old one.
 
 ## Roll back
 
-`aws cloudformation delete-stack --region us-east-1 --stack-name ulfhedinn-owner-alerts`. The sites' alert steps skip themselves when `OWNER_ALERTS_ROLE_ARN` is empty, so delete the repo variables as well. Delete the k3s-cluster user's access key first (`aws iam delete-access-key`), or CloudFormation can't delete the user.
+`aws cloudformation delete-stack --region us-east-1 --stack-name ulfhedinn-owner-alerts`. The sites' alert steps skip themselves when `OWNER_ALERTS_ROLE_ARN` is empty, so delete the repo variables as well. Delete the k3s-cluster user's access key first (`aws iam delete-access-key`), or CloudFormation can't delete the user. The same applies if you remove just the k3s-cluster user by reverting its part of the template and redeploying.
