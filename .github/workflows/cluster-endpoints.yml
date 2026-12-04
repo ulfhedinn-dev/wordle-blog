@@ -1,0 +1,127 @@
+name: Cluster endpoints
+
+# Outside-in check of the highland k3s cluster's public endpoints (grafana, paperclip,
+# registry), run from GitHub so it still works when the cluster, the tunnel or the home
+# network is down. It lives here because this repo's main branch can already publish to the
+# shared `ulfhedinn-owner-alerts` SNS topic (k3s-cluster is private and has no AWS access).
+# Gap 5 of the k3s-cluster baseline (ULF-87).
+#
+# - Hourly. GitHub sometimes drops or delays scheduled runs; that only delays detection.
+#   Whether the cluster is alive at all is the k3s-cluster heartbeat alarm's job, not this one's.
+# - An endpoint must fail twice, 3 minutes apart, before anyone is emailed.
+# - One email when an outage starts, a reminder every 6 hours while it lasts, and one when
+#   it recovers. The previous run's result (and whether its email went out) says which, so
+#   a failed send is retried on the next run.
+# - GitHub disables scheduled workflows in a public repo after 60 days without commits;
+#   the daily Wordle posts keep this one alive.
+#
+# Repository variables (shared with canary.yml):
+#   OWNER_ALERTS_ROLE_ARN  - IAM role this repo assumes via OIDC (sns:Publish on the topic only)
+#   OWNER_ALERTS_TOPIC_ARN - arn of the ulfhedinn-owner-alerts topic
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  actions: read
+
+concurrency:
+  group: cluster-endpoints
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: grafana, paperclip, registry reachable
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check endpoints (retry once after 3 minutes)
+        id: check
+        run: |
+          set -o pipefail
+          if bash .github/scripts/cluster_endpoints_check.sh | tee check.log; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "First check failed; retrying in 3 minutes."
+          sleep 180
+          if bash .github/scripts/cluster_endpoints_check.sh | tee check.log; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$(tail -n 1 check.log)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decide whether to email
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OK: ${{ steps.check.outputs.ok }}
+        run: |
+          # The previous run on main that finished as success or failure (cancelled and
+          # timed-out runs say nothing about the endpoints, so they're skipped).
+          prev_json=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cluster-endpoints.yml \
+            --branch main --status completed --limit 10 --json databaseId,conclusion \
+            --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID})
+                       | select(.conclusion == \"success\" or .conclusion == \"failure\")][0] // {}") || prev_json="{}"
+          prev=$(jq -r '.conclusion // "none"' <<<"$prev_json")
+          # Whether that run's email went out: a failed login or send must not count as
+          # "already told".
+          prev_email="none"
+          if [ "$prev" = "failure" ]; then
+            prev_id=$(jq -r '.databaseId' <<<"$prev_json")
+            prev_email=$(gh run view "$prev_id" --repo "$GITHUB_REPOSITORY" --json jobs \
+              --jq '[.jobs[].steps[] | select(.name == "Configure AWS credentials" or .name == "Email the owner") | .conclusion]
+                    | if index("failure") then "failure" elif length == 0 then "unknown" else .[-1] end') || prev_email="unknown"
+          fi
+          echo "Previous run: ${prev} (its email step: ${prev_email})"
+          hour=$(date -u +%H)
+          if [ "$OK" = "true" ]; then
+            if [ "$prev" = "failure" ]; then echo "send=recovered" >> "$GITHUB_OUTPUT"; fi
+          elif [ "$prev" != "failure" ] || [ "$prev_email" = "failure" ] || [ "$prev_email" = "unknown" ]; then
+            # New outage, or the last attempt to tell the owner failed: (re)send.
+            echo "send=down" >> "$GITHUB_OUTPUT"
+          elif [ $((10#$hour % 6)) -eq 0 ]; then
+            echo "send=reminder" >> "$GITHUB_OUTPUT"
+          else
+            echo "Still down; already emailed. Next reminder on a 6-hourly UTC hour."
+          fi
+
+      - name: Configure AWS credentials
+        if: steps.decide.outputs.send != '' && vars.OWNER_ALERTS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.OWNER_ALERTS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Email the owner
+        if: steps.decide.outputs.send != ''
+        env:
+          OWNER_ALERTS_TOPIC_ARN: ${{ vars.OWNER_ALERTS_TOPIC_ARN }}
+          SEND: ${{ steps.decide.outputs.send }}
+          REASON: ${{ steps.check.outputs.reason }}
+        run: |
+          case "$SEND" in
+            recovered)
+              bash .github/scripts/owner_alert.sh "k3s cluster: endpoints are back up" \
+                "grafana, paperclip and registry are reachable from outside again." ;;
+            reminder)
+              bash .github/scripts/owner_alert.sh "k3s cluster (still down): ${REASON}" \
+                "${REASON} This is a 6-hourly reminder; the outage is still ongoing. See the k3s-cluster README for where to look." ;;
+            *)
+              bash .github/scripts/owner_alert.sh "k3s cluster: ${REASON}" \
+                "${REASON} Checked from GitHub through Cloudflare, twice, 3 minutes apart. If all three are down, suspect the cloudflared tunnel, the home network or power; if one is, that service. See the k3s-cluster README." ;;
+          esac
+
+      - name: Fail the run
+        if: steps.check.outputs.ok != 'true'
+        env:
+          REASON: ${{ steps.check.outputs.reason }}
+        run: |
+          echo "::error::${REASON}"
+          exit 1
