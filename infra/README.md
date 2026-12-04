@@ -8,8 +8,12 @@ It lives here because wordle-blog is the first site to use it. It isn't wordle-b
 |---|---|
 | SNS topic | `ulfhedinn-owner-alerts` (us-east-1), with the owner's email subscription |
 | IAM role | `github-owner-alerts-publish`: GitHub OIDC, `main` branch only, `sns:Publish` on that topic and nothing else |
+| IAM user | `k3s-cluster-owner-alerts`: static key for the home k3s cluster (no OIDC there). `sns:Publish` on that topic, plus `cloudwatch:PutMetricData` in namespace `Ulfhedinn/K3s` only. No console login |
+| CloudWatch alarm | `k3s-cluster-heartbeat-missing`: emails the topic after 15 minutes with no `Heartbeat` metric from the cluster, and again when it recovers |
 
-Cost: $0 (SNS email is free for the first 1,000 a month; IAM is free).
+Cost: about $0.40/month: $0.10 for the alarm and $0.30 for the one custom metric. SNS email is free for the first 1,000 a month, and IAM is free.
+
+The topic policy also lets CloudWatch alarms in this account publish to the topic. A custom topic policy replaces the default one, so alarm actions fail without that grant.
 
 ## Deploy / update (owner-approved changes only)
 
@@ -59,6 +63,25 @@ repo:ulfhedinn-dev@337987238/<repo>@<repo-id>:ref:refs/heads/main
 
 To get `<repo-id>`, run `gh api repos/ulfhedinn-dev/<repo> --jq .id`. Jobs that assume the role must **not** set `environment:`. A job with an environment gets an `environment:<name>` subject, and the role rejects it.
 
+## k3s-cluster key
+
+The cluster's access key is created by hand, never by CloudFormation, so the secret doesn't show up in stack outputs or events. It is piped straight into a SealedSecret, so the plaintext key is never written to disk or pasted anywhere; only the encrypted file is:
+
+```sh
+# Stop if the user already has a key: rotate instead (below).
+aws iam list-access-keys --user-name k3s-cluster-owner-alerts
+# Use the read-only kubeconfig; this only reads the controller's public cert.
+aws iam create-access-key --user-name k3s-cluster-owner-alerts --output json \
+  | jq '{apiVersion: "v1", kind: "Secret", type: "Opaque",
+         metadata: {name: "owner-alerts-aws", namespace: "monitoring"},
+         stringData: {AWS_ACCESS_KEY_ID: .AccessKey.AccessKeyId, AWS_SECRET_ACCESS_KEY: .AccessKey.SecretAccessKey}}' \
+  | kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --scope strict -o yaml \
+  > sealed-secret-owner-alerts-aws.yaml
+kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --validate < sealed-secret-owner-alerts-aws.yaml
+```
+
+Then commit the file to k3s-cluster as `infrastructure/monitoring/sealed-secret-owner-alerts-aws.yaml`. To rotate: create a second key the same way, land the new SealedSecret, wait for the cluster to pick it up, then `aws iam delete-access-key` the old one.
+
 ## Roll back
 
-`aws cloudformation delete-stack --region us-east-1 --stack-name ulfhedinn-owner-alerts`. The sites' alert steps skip themselves when `OWNER_ALERTS_ROLE_ARN` is empty, so delete the repo variables as well.
+`aws cloudformation delete-stack --region us-east-1 --stack-name ulfhedinn-owner-alerts`. The sites' alert steps skip themselves when `OWNER_ALERTS_ROLE_ARN` is empty, so delete the repo variables as well. Delete the k3s-cluster user's access key first (`aws iam delete-access-key`), or CloudFormation can't delete the user.
