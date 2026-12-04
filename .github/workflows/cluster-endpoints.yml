@@ -10,7 +10,10 @@ name: Cluster endpoints
 #   Whether the cluster is alive at all is the k3s-cluster heartbeat alarm's job, not this one's.
 # - An endpoint must fail twice, 3 minutes apart, before anyone is emailed.
 # - One email when an outage starts, a reminder every 6 hours while it lasts, and one when
-#   it recovers. The previous run's result says which.
+#   it recovers. The previous run's result (and whether its email went out) says which, so
+#   a failed send is retried on the next run.
+# - GitHub disables scheduled workflows in a public repo after 60 days without commits;
+#   the daily Wordle posts keep this one alive.
 #
 # Repository variables (shared with canary.yml):
 #   OWNER_ALERTS_ROLE_ARN  - IAM role this repo assumes via OIDC (sns:Publish on the topic only)
@@ -60,15 +63,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OK: ${{ steps.check.outputs.ok }}
         run: |
-          # Result of the previous completed run of this workflow on main.
-          prev=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cluster-endpoints.yml \
-            --branch main --status completed --limit 5 --json databaseId,conclusion \
-            --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID})][0].conclusion // \"none\"") || prev="unknown"
-          echo "Previous run: ${prev}"
+          # The previous run on main that finished as success or failure (cancelled and
+          # timed-out runs say nothing about the endpoints, so they're skipped).
+          prev_json=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cluster-endpoints.yml \
+            --branch main --status completed --limit 10 --json databaseId,conclusion \
+            --jq "[.[] | select(.databaseId != ${GITHUB_RUN_ID})
+                       | select(.conclusion == \"success\" or .conclusion == \"failure\")][0] // {}") || prev_json="{}"
+          prev=$(jq -r '.conclusion // "none"' <<<"$prev_json")
+          # Whether that run's email went out: a failed login or send must not count as
+          # "already told".
+          prev_email="none"
+          if [ "$prev" = "failure" ]; then
+            prev_id=$(jq -r '.databaseId' <<<"$prev_json")
+            prev_email=$(gh run view "$prev_id" --repo "$GITHUB_REPOSITORY" --json jobs \
+              --jq '[.jobs[].steps[] | select(.name == "Configure AWS credentials" or .name == "Email the owner") | .conclusion]
+                    | if index("failure") then "failure" elif length == 0 then "unknown" else .[-1] end') || prev_email="unknown"
+          fi
+          echo "Previous run: ${prev} (its email step: ${prev_email})"
           hour=$(date -u +%H)
           if [ "$OK" = "true" ]; then
             if [ "$prev" = "failure" ]; then echo "send=recovered" >> "$GITHUB_OUTPUT"; fi
-          elif [ "$prev" != "failure" ]; then
+          elif [ "$prev" != "failure" ] || [ "$prev_email" = "failure" ] || [ "$prev_email" = "unknown" ]; then
+            # New outage, or the last attempt to tell the owner failed: (re)send.
             echo "send=down" >> "$GITHUB_OUTPUT"
           elif [ $((10#$hour % 6)) -eq 0 ]; then
             echo "send=reminder" >> "$GITHUB_OUTPUT"
