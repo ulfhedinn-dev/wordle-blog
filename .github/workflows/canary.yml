@@ -14,6 +14,11 @@ on:
     # 19:23, 21:23 and 23:23 UTC = 11:23 AM-3:23 PM PST / 12:23-4:23 PM PDT.
     - cron: "23 19,21,23 * * *"
   workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Skip the check and send a test alert, to confirm email reaches the owner"
+        type: boolean
+        default: false
 
 permissions:
   id-token: write
@@ -33,8 +38,15 @@ jobs:
 
       - name: Check site and today's post
         id: check
+        env:
+          TEST_ALERT: ${{ inputs.test_alert }}
         run: |
           set -o pipefail
+          if [ "$TEST_ALERT" = "true" ]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "reason=TEST alert from a manual run (no action needed)." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if bash .github/scripts/freshness_check.sh | tee check.log; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
