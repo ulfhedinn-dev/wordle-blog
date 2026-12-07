@@ -3,7 +3,8 @@ Description: >-
   Shared owner alert path for ulfhedinn-dev sites that have no AWS app of their own
   (GitHub Pages and other Tier 1s sites). One SNS topic with the owner's email
   subscription, and one GitHub OIDC role whose only permission is sns:Publish on it.
-  Also the k3s-cluster's send-only IAM user and its heartbeat alarm.
+  Also the k3s-cluster's send-only IAM user and its heartbeat alarm, and the
+  cluster Grafana's read-only CloudWatch IAM user.
   See infra/README.md. Stack name: ulfhedinn-owner-alerts (us-east-1).
 
 Parameters:
@@ -133,6 +134,30 @@ Resources:
                   StringEquals:
                     cloudwatch:namespace: Ulfhedinn/K3s
 
+  # The cluster Grafana's CloudWatch data source. Read-only: metrics and alarms, nothing
+  # else (no logs, no tag or region lookups, no writes). These actions have no
+  # resource-level permissions, so Resource has to be "*". Key created outside
+  # CloudFormation like the one above; see infra/README.md. No login profile.
+  K3sClusterGrafanaReadonlyUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: k3s-cluster-grafana-readonly
+      Policies:
+        - PolicyName: k3s-cluster-grafana-readonly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadCloudWatchMetricsAndAlarms
+                Effect: Allow
+                Action:
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListMetrics
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:DescribeAlarmsForMetric
+                  - cloudwatch:DescribeAlarmHistory
+                Resource: "*"
+
   # A CronJob in the cluster sends Heartbeat every few minutes. 15 minutes of silence
   # (3 x 5-minute periods with no data) means the cluster, its network or its
   # monitoring is down, and nothing inside the cluster can say so.
@@ -168,6 +193,9 @@ Outputs:
   K3sClusterAlertsUserArn:
     Description: k3s-cluster's send-only IAM user (key sealed into k3s-cluster as owner-alerts-aws)
     Value: !GetAtt K3sClusterAlertsUser.Arn
+  K3sClusterGrafanaReadonlyUserArn:
+    Description: Cluster Grafana's read-only CloudWatch IAM user (key sealed into k3s-cluster as grafana-cloudwatch-readonly)
+    Value: !GetAtt K3sClusterGrafanaReadonlyUser.Arn
   K3sClusterHeartbeatAlarmArn:
     Description: Fires after 15 minutes with no Heartbeat in Ulfhedinn/K3s
     Value: !GetAtt K3sClusterHeartbeatAlarm.Arn
