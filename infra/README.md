@@ -9,6 +9,7 @@ It lives here because wordle-blog is the first site to use it. It isn't wordle-b
 | SNS topic | `ulfhedinn-owner-alerts` (us-east-1), with the owner's email subscription |
 | IAM role | `github-owner-alerts-publish`: GitHub OIDC, `main` branch only, `sns:Publish` on that topic and nothing else |
 | IAM user | `k3s-cluster-owner-alerts`: static key for the home k3s cluster (no OIDC there). `sns:Publish` on that topic, plus `cloudwatch:PutMetricData` in namespace `Ulfhedinn/K3s` only. No console login |
+| IAM user | `k3s-cluster-grafana-readonly`: static key for the cluster Grafana's CloudWatch data source. Read-only: `cloudwatch:GetMetricData`, `GetMetricStatistics`, `ListMetrics`, `DescribeAlarms`, `DescribeAlarmsForMetric`, `DescribeAlarmHistory`. No logs, no writes, no console login |
 | CloudWatch alarm | `k3s-cluster-heartbeat-missing`: emails the topic after 15–20 minutes with no `Heartbeat` metric from the cluster, and again when it recovers |
 
 Cost: about $0.40/month: $0.10 for the alarm and $0.30 for the one custom metric. SNS email is free for the first 1,000 a month, and IAM is free.
@@ -90,6 +91,32 @@ If any step after `create-access-key` fails, nobody holds the new key: delete it
 
 Then commit the file to k3s-cluster as `infrastructure/monitoring/sealed-secret-owner-alerts-aws.yaml`. To rotate: create a second key the same way, land the new SealedSecret, wait for the cluster to pick it up, then `aws iam delete-access-key` the old one.
 
+## k3s-cluster Grafana key
+
+The cluster Grafana's CloudWatch data source uses its own read-only user, `k3s-cluster-grafana-readonly`, so a leaked Grafana key can read metrics and alarms but can't send alerts, write metrics or read logs. The key is made the same way as the one above: by hand, piped straight into a SealedSecret.
+
+```sh
+set -o pipefail
+# Stop if the user already has a key: rotate instead (below).
+aws iam list-access-keys --user-name k3s-cluster-grafana-readonly
+kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --fetch-cert > sealing-cert.pem
+openssl x509 -in sealing-cert.pem -noout -enddate   # must print a date; stop here if it errors
+aws iam create-access-key --user-name k3s-cluster-grafana-readonly --output json \
+  | jq '{apiVersion: "v1", kind: "Secret", type: "Opaque",
+         metadata: {name: "grafana-cloudwatch-readonly", namespace: "grafana"},
+         stringData: {"aws-access-key-id": .AccessKey.AccessKeyId, "aws-secret-access-key": .AccessKey.SecretAccessKey}}' \
+  | kubeseal --cert sealing-cert.pem --scope strict -o yaml \
+  > sealed-secret-grafana-cloudwatch-readonly.yaml
+grep -q 'aws-secret-access-key:' sealed-secret-grafana-cloudwatch-readonly.yaml \
+  && kubeseal --controller-namespace sealed-secrets --controller-name sealed-secrets --validate < sealed-secret-grafana-cloudwatch-readonly.yaml
+```
+
+The same clean-up rule applies: if a step after `create-access-key` fails, delete the new key and start again.
+
+Commit the file to k3s-cluster next to `infrastructure/monitoring/helmrelease-grafana.yaml`, where the Grafana CloudWatch data source reads it. Check the key from a shell that has it: `aws cloudwatch describe-alarms --max-items 1` should work and `aws cloudwatch put-metric-data` should be denied.
+
+To rotate: create a second key the same way (a user can hold two), land the new SealedSecret, restart Grafana (`kubectl -n grafana rollout restart deploy/grafana`) and check a CloudWatch panel loads, then `aws iam delete-access-key` the old one. `aws iam get-access-key-last-used --access-key-id <old id>` should stop advancing before you delete it.
+
 ## Roll back
 
-`aws cloudformation delete-stack --region us-east-1 --stack-name ulfhedinn-owner-alerts`. The sites' alert steps skip themselves when `OWNER_ALERTS_ROLE_ARN` is empty, so delete the repo variables as well. Delete the k3s-cluster user's access key first (`aws iam delete-access-key`), or CloudFormation can't delete the user. The same applies if you remove just the k3s-cluster user by reverting its part of the template and redeploying.
+`aws cloudformation delete-stack --region us-east-1 --stack-name ulfhedinn-owner-alerts`. The sites' alert steps skip themselves when `OWNER_ALERTS_ROLE_ARN` is empty, so delete the repo variables as well. Delete the access keys of both k3s-cluster users (`k3s-cluster-owner-alerts` and `k3s-cluster-grafana-readonly`) first (`aws iam delete-access-key`), or CloudFormation can't delete the users. The same applies if you remove just one of them by reverting its part of the template and redeploying.
