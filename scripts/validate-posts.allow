@@ -1,0 +1,5 @@
+# Legacy posts published with bad data. Exempt from validate-posts.sh until the posts are fixed.
+2026-04-17-wordle-1986-belle.md   # number 1986, should be 1763
+2026-04-20-wordle-1767-weave.md   # number 1767, should be 1766 (clump on 04-21 is 1767)
+2026-07-19-wordle-1856-churn.md   # solved: True; share_text says X/6 but guesses: 3
+2026-12-08-wordle-1998-smoky.md   # solved/guesses swapped; title says X/6 but grid solved on row 4

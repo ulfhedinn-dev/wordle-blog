@@ -30,6 +30,12 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
 
+      - name: Validate posts
+        run: bash scripts/validate-posts.sh
+
+      - name: Test post scripts
+        run: bash scripts/test-scripts.sh
+
       - name: Build site
         run: bundle exec jekyll build
         env:
@@ -37,6 +43,9 @@ jobs:
 
       - name: Check internal links
         run: bundle exec htmlproofer _site --disable-external --no-enforce-https
+
+      - name: Check feed contains newest post
+        run: bash scripts/check-feed.sh
 
       - name: Check new-post.sh
         run: bash -n scripts/new-post.sh
