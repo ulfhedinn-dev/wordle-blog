@@ -9,7 +9,7 @@ It lives here because wordle-blog is the first site to use it. It isn't wordle-b
 | SNS topic | `ulfhedinn-owner-alerts` (us-east-1), with the owner's email subscription |
 | IAM role | `github-owner-alerts-publish`: GitHub OIDC, `main` branch only, `sns:Publish` on that topic and nothing else |
 | IAM user | `k3s-cluster-owner-alerts`: static key for the home k3s cluster (no OIDC there). `sns:Publish` on that topic, plus `cloudwatch:PutMetricData` in namespace `Ulfhedinn/K3s` only. No console login |
-| IAM user | `k3s-cluster-grafana-readonly`: static key for the cluster Grafana's CloudWatch data source. Read-only: `cloudwatch:GetMetricData`, `GetMetricStatistics`, `ListMetrics`, `DescribeAlarms`, `DescribeAlarmsForMetric`, `DescribeAlarmHistory`. No logs, no writes, no console login |
+| IAM user | `k3s-cluster-grafana-readonly`: static key for the cluster Grafana's CloudWatch data source. Read-only: `cloudwatch:GetMetricData`, `GetMetricStatistics`, `ListMetrics`, `DescribeAlarms`, `DescribeAlarmsForMetric`, `DescribeAlarmHistory`; plus read-only CloudWatch Logs on the givemeyour-email Lambda and API Gateway log groups only (ULF-1230). No writes, no console login |
 | CloudWatch alarm | `k3s-cluster-heartbeat-missing`: emails the topic after 15–20 minutes with no `Heartbeat` metric from the cluster, and again when it recovers |
 
 Cost: about $0.40/month: $0.10 for the alarm and $0.30 for the one custom metric. SNS email is free for the first 1,000 a month, and IAM is free.
@@ -93,7 +93,7 @@ Then commit the file to k3s-cluster as `infrastructure/monitoring/sealed-secret-
 
 ## k3s-cluster Grafana key
 
-The cluster Grafana's CloudWatch data source uses its own read-only user, `k3s-cluster-grafana-readonly`, so a leaked Grafana key can read metrics and alarms but can't send alerts, write metrics or read logs. The key is made the same way as the one above: by hand, piped straight into a SealedSecret.
+The cluster Grafana's CloudWatch data source uses its own read-only user, `k3s-cluster-grafana-readonly`, so a leaked Grafana key can read metrics and alarms but can't send alerts or write metrics, and can read logs only for the givemeyour-email groups. The key is made the same way as the one above: by hand, piped straight into a SealedSecret.
 
 ```sh
 set -o pipefail
